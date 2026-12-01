@@ -15,6 +15,17 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 @Testcontainers(disabledWithoutDocker = true)
 @JdbcTest
@@ -63,6 +74,64 @@ class TelemetryRepositoryTest {
 
         assertEquals(2, result.remainingStock());
         assertTrue(result.lowStock());
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void concurrentReplayOfSameEventCreatesOneMovement() throws Exception {
+        var executor = Executors.newFixedThreadPool(2);
+        var gate = new CountDownLatch(1);
+        try {
+            Future<TelemetryIngestService.IngestResult> first = executor.submit(() -> {
+                gate.await();
+                return repository.record(event("evt-race", 1, 3));
+            });
+            Future<TelemetryIngestService.IngestResult> second = executor.submit(() -> {
+                gate.await();
+                return repository.record(event("evt-race", 1, 3));
+            });
+            gate.countDown();
+            var results = List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS));
+
+            assertNotNull(results.getFirst().movementId());
+            assertEquals(results.getFirst().movementId(), results.getLast().movementId());
+            assertEquals(1, results.stream().filter(result -> result.outcome().equals("RECORDED")).count());
+            assertEquals(1, results.stream().filter(result -> result.outcome().equals("DUPLICATE")).count());
+            assertEquals(7, jdbc.queryForObject("SELECT stock_count FROM inventory_items WHERE item_id='item-01'", Integer.class));
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM stock_movements", Integer.class));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void concurrentEventsWithSameDeviceSequenceAllowOnlyOneMovement() throws Exception {
+        var executor = Executors.newFixedThreadPool(2);
+        var gate = new CountDownLatch(1);
+        try {
+            Future<String> first = executor.submit(() -> recordOutcome(gate, event("evt-seq-a", 1, 2)));
+            Future<String> second = executor.submit(() -> recordOutcome(gate, event("evt-seq-b", 1, 2)));
+            gate.countDown();
+            var outcomes = List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS));
+
+            assertEquals(1, outcomes.stream().filter("RECORDED"::equals).count());
+            assertEquals(1, outcomes.stream().filter("CONFLICT"::equals).count());
+            assertEquals(8, jdbc.queryForObject("SELECT stock_count FROM inventory_items WHERE item_id='item-01'", Integer.class));
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM stock_movements", Integer.class));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private String recordOutcome(CountDownLatch gate, DeviceEvent event) throws Exception {
+        gate.await();
+        try {
+            repository.record(event);
+            return "RECORDED";
+        } catch (ResponseStatusException conflict) {
+            return "CONFLICT";
+        }
     }
 
     @Test

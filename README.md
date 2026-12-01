@@ -63,3 +63,7 @@ This first slice is a single service with a PostgreSQL transaction; it is not ye
 ## License
 
 No license has been selected. Until one is added, standard copyright restrictions apply; do not assume the code is licensed for reuse.
+
+## Concurrency verification status
+
+PostgreSQL Testcontainers tests now include simultaneous retries of the same event and two different events contending for the same device sequence. They verify that only one stock movement is written and that the losing request receives the appropriate duplicate/conflict outcome. These tests require PostgreSQL and Docker and have not been run in the current environment. See `docs/ai/CURRENT_STATE.md`; do not treat test presence as a passing verification result.
